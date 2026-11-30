@@ -3,56 +3,88 @@ package app
 import (
 	"bookget/config"
 	"bookget/pkg/gohttp"
-	"bookget/pkg/util"
-	"bytes"
+	"bookget/pkg/progressbar"
 	"context"
-	"encoding/json"
+	"crypto/tls"
 	"errors"
 	"fmt"
-	"log"
+	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
+	"time"
 )
 
 type KyudbSnu struct {
-	dt     *DownloadTask
-	itemId string
-	entry  string
+	ctx    context.Context
+	cancel context.CancelFunc
+	client *http.Client
+	jar    *cookiejar.Jar
+
+	responseBody []byte
+	tmpFile      string
+	urlsFile     string
+	bufBuilder   strings.Builder
+	bufBody      string
+	canvases     []string
+
+	rawUrl    string
+	parsedUrl *url.URL
+	savePath  string
+	bookId    string
 }
 
 func NewKyudbSnu() *KyudbSnu {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// 创建自定义 Transport 忽略 SSL 验证
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true,
+		},
+	}
+	jar, _ := cookiejar.New(nil)
 	return &KyudbSnu{
 		// 初始化字段
-		dt: new(DownloadTask),
+		client: &http.Client{Timeout: config.Conf.Timeout * time.Second, Jar: jar, Transport: tr},
+		ctx:    ctx,
+		cancel: cancel,
 	}
 }
 
 func (r *KyudbSnu) GetRouterInit(sUrl string) (map[string]interface{}, error) {
-	msg, err := r.Run(sUrl)
+	r.rawUrl = sUrl
+	r.parsedUrl, _ = url.Parse(r.rawUrl)
+	msg, err := r.Run()
 	return map[string]interface{}{
-		"url": sUrl,
+		"url": r.rawUrl,
 		"msg": msg,
 	}, err
 }
 
-func (r *KyudbSnu) Run(sUrl string) (msg string, err error) {
-
-	r.dt.UrlParsed, err = url.Parse(sUrl)
-	r.dt.Url = sUrl
-
-	r.dt.BookId = r.getBookId(r.dt.Url)
-	if r.dt.BookId == "" {
-		return "requested URL was not found.", err
+func (r *KyudbSnu) Run() (msg string, err error) {
+	r.bookId = r.getBookId()
+	if r.bookId == "" {
+		return "[err=getBookId]", err
 	}
-	r.dt.Jar, _ = cookiejar.New(nil)
-	r.entry = r.getEntryPage(sUrl)
-	r.itemId = r.getItemId(sUrl)
-	return r.download()
+	r.savePath = config.Conf.Directory
+
+	r.canvases, err = r.getCanvases(r.rawUrl)
+	if err != nil || r.canvases == nil {
+		return "", err
+	}
+
+	r.urlsFile = path.Join(r.savePath, "urls.txt")
+	err = os.WriteFile(r.urlsFile, []byte(r.bufBuilder.String()), os.ModePerm)
+	if err != nil {
+		return "", err
+	}
+
+	r.do(r.canvases)
+	return "", nil
 }
 
 func (r *KyudbSnu) getEntryPage(sUrl string) (entry string) {
@@ -72,294 +104,148 @@ func (r *KyudbSnu) getItemId(sUrl string) (itemId string) {
 	return itemId
 }
 
-func (r *KyudbSnu) getBookId(sUrl string) (bookId string) {
-	m := regexp.MustCompile(`(?i)book_cd=([A-z0-9_-]+)`).FindStringSubmatch(sUrl)
+func (r *KyudbSnu) getBookId() (bookId string) {
+	m := regexp.MustCompile(`(?i)book_cd=([A-z0-9_-]+)`).FindStringSubmatch(r.rawUrl)
 	if m != nil {
 		bookId = m[1]
 	}
 	return bookId
 }
 
-func (r *KyudbSnu) download() (msg string, err error) {
-	log.Printf("Get %s\n", r.dt.Url)
-	bs, err := r.getBody(r.dt.Url, r.dt.Jar)
-	if err != nil || bs == nil {
-		return "requested URL was not found.", err
+func (r *KyudbSnu) do(canvases []string) (msg string, err error) {
+	sizeVol := len(canvases)
+	if sizeVol <= 0 {
+		return "[err=letsGo]", err
 	}
-	//PDF
-	if bytes.Contains(bs, []byte("name=\"mfpdf_link\"")) {
-		r.dt.SavePath = config.Conf.Directory
-		canvases, err := r.getPdfUrls(r.dt.Url)
-		if err != nil || canvases == nil {
-			return "requested URL was not found.", err
-		}
-		log.Printf(" %d volumes \n", len(canvases))
-		r.doPdf(canvases)
-		return "", nil
-	}
-	//图片
-	if r.itemId == "" && r.entry == "renderer" {
-		match := regexp.MustCompile(`item_cd=([A-z0-9_-]+)`).FindSubmatch(bs)
-		if match == nil {
-			return "requested URL was not found.", err
-		}
-		r.itemId = string(match[1])
-	}
-	respVolume, err := r.getVolumes(r.dt.Url, r.dt.Jar)
-	if err != nil {
-		return "getVolumes", err
-	}
-	for i, vol := range respVolume {
-		if !config.VolumeRange(i) {
-			continue
-		}
-		r.dt.SavePath = CreateDirectory(vol)
-		canvases, err := r.getCanvases(vol, r.dt.Jar)
-		if err != nil || canvases == nil {
-			continue
-		}
-		log.Printf(" %d/%d volume, %d pages \n", i+1, len(respVolume), len(canvases))
-		r.do(canvases)
-	}
-	return "", nil
-}
 
-func (r *KyudbSnu) do(imgUrls []string) (msg string, err error) {
-	if imgUrls == nil {
-		return
-	}
-	fmt.Println()
-	referer := fmt.Sprintf("%s://%s/pf01/rendererImg.do", r.dt.UrlParsed.Scheme, r.dt.UrlParsed.Host)
-	size := len(imgUrls)
-	ctx := context.Background()
-	for i, uri := range imgUrls {
-		if !config.PageRange(i, size) {
+	bar := progressbar.Default(int64(sizeVol), "downloading")
+	for i, imgUrl := range canvases {
+		i++
+		sortId := fmt.Sprintf("%04d", i)
+		fileName := sortId + config.Conf.FileExt
+
+		if imgUrl == "" || !config.PageRange(i, sizeVol) {
+			bar.Add(1)
 			continue
 		}
-		if uri == "" {
+		//跳过存在的文件
+		targetFilePath := path.Join(r.savePath, fileName)
+		if FileExist(targetFilePath) {
+			bar.Add(1)
 			continue
 		}
-		ext := util.FileExt(uri)
-		sortId := fmt.Sprintf("%04d", i+1)
-		log.Printf("Get %d/%d page, URL: %s\n", i+1, len(imgUrls), uri)
-		filename := sortId + ext
-		dest := path.Join(r.dt.SavePath, filename)
-		opts := gohttp.Options{
-			DestFile:    dest,
-			Overwrite:   false,
-			Concurrency: 1,
-			CookieFile:  config.Conf.CookieFile,
-			HeaderFile:  config.Conf.HeaderFile,
-			CookieJar:   r.dt.Jar,
-			Headers: map[string]interface{}{
-				"User-Agent": config.Conf.UserAgent,
-				"Referer":    referer,
-			},
-		}
-		_, err = gohttp.FastGet(ctx, uri, opts)
-		if err != nil {
-			fmt.Println(err)
-			break
+
+		ok, err := r.imageDownloader(imgUrl, targetFilePath)
+		if err == nil && ok {
+			bar.Add(1)
 		}
 	}
 	fmt.Println()
 	return "", err
 }
 
-func (r *KyudbSnu) doPdf(imgUrls []string) (msg string, err error) {
-	if imgUrls == nil {
-		return
+func (r *KyudbSnu) getCanvases(vol string) (canvases []string, err error) {
+	r.responseBody, err = r.getBody(r.rawUrl)
+	if err != nil {
+		return nil, err
 	}
-	fmt.Println()
-	referer := url.QueryEscape(r.dt.Url)
-	size := len(imgUrls)
-	var wg sync.WaitGroup
-	q := QueueNew(int(config.Conf.Threads))
-	for i, uri := range imgUrls {
-		if uri == "" || !config.PageRange(i, size) {
-			continue
-		}
-		sortId := fmt.Sprintf("%04d", i+1)
-		filename := sortId + ".pdf"
-		dest := path.Join(r.dt.SavePath, filename)
-		if FileExist(dest) {
-			continue
-		}
-		imgUrl := uri
-		log.Printf("Get %d/%d, URL: %s\n", i+1, size, imgUrl)
-		wg.Add(1)
-		q.Go(func() {
-			defer wg.Done()
-			ctx := context.Background()
-			opts := gohttp.Options{
-				DestFile:    dest,
-				Overwrite:   false,
-				Concurrency: 1,
-				CookieFile:  config.Conf.CookieFile,
-				HeaderFile:  config.Conf.HeaderFile,
-				CookieJar:   r.dt.Jar,
-				Headers: map[string]interface{}{
-					"User-Agent": config.Conf.UserAgent,
-					"Referer":    referer,
-				},
+	htmlStr := string(r.responseBody)
+
+	// 1) 唯一的 path 模板
+	pathRe := regexp.MustCompile(`(?i)<input[^>]*name=["']path["'][^>]*value=["']([^"']+)["']`)
+	pathMatch := pathRe.FindStringSubmatch(htmlStr)
+	if len(pathMatch) < 2 {
+		return nil, errors.New("no path input found in page")
+	}
+	pathTemplate := pathMatch[1] // /data01/.../GC05498_00_0001/GC05498_00_IL_0001_000a.jpg
+
+	// 2) 提取页码区域：<ul class="tab-page-list"> ... </ul>
+	pageListRe := regexp.MustCompile(`(?is)<ul[^>]*class=["'][^"']*tab-page-list[^"']*["'][^>]*>(.*?)</ul>`)
+	pageListMatch := pageListRe.FindStringSubmatch(htmlStr)
+	if len(pageListMatch) < 2 {
+		return nil, errors.New("no tab-page-list found in page")
+	}
+	pageListHtml := pageListMatch[1]
+
+	// 3) 页码（只在 tab-page-list 区域内提取）
+	pageRe := regexp.MustCompile(`(?i)data-page_no=["']?([A-Za-z0-9]+)["']?`)
+	pageMatches := pageRe.FindAllStringSubmatch(pageListHtml, -1)
+	if len(pageMatches) == 0 {
+		return nil, errors.New("no data-page_no found in tab-page-list")
+	}
+
+	// 4) 多册：<select id="vol_sel"> ... <option value="0001"> ...
+	vols := []string{"0001"} // 默认单册
+	volSelRe := regexp.MustCompile(`(?is)<select[^>]*id=["']vol_sel["'][^>]*>(.*?)</select>`)
+	if vs := volSelRe.FindStringSubmatch(htmlStr); len(vs) > 1 {
+		optRe := regexp.MustCompile(`(?i)<option[^>]*value=["']([^"']+)["']`)
+		optMatches := optRe.FindAllStringSubmatch(vs[1], -1)
+		if len(optMatches) > 0 {
+			vols = vols[:0]
+			for _, om := range optMatches {
+				vols = append(vols, om[1])
 			}
-			gohttp.FastGet(ctx, imgUrl, opts)
-			util.PrintSleepTime(config.Conf.Sleep)
-			fmt.Println()
-		})
-	}
-	wg.Wait()
-	fmt.Println()
-	return "", err
-}
-
-func (r *KyudbSnu) getVolumes(sUrl string, jar *cookiejar.Jar) (volumes []string, err error) {
-	d := map[string]interface{}{
-		"item_cd":       r.itemId,
-		"book_cd":       r.dt.BookId,
-		"vol_no":        "",
-		"page_no":       "",
-		"imgFileNm":     "",
-		"tbl_conts_seq": "",
-		"mokNm":         "",
-		"add_page_no":   "",
-	}
-	ctx := context.Background()
-	cli := gohttp.NewClient(ctx, gohttp.Options{
-		CookieFile: config.Conf.CookieFile,
-		CookieJar:  jar,
-		Headers: map[string]interface{}{
-			"User-Agent":   config.Conf.UserAgent,
-			"Referer":      url.PathEscape(sUrl),
-			"Content-Type": "application/x-www-form-urlencoded",
-		},
-		FormParams: d,
-	})
-	resp, err := cli.Post(fmt.Sprintf("%s://%s/pf01/rendererImg.do", r.dt.UrlParsed.Scheme, r.dt.UrlParsed.Host))
-	bs, err := resp.GetBody()
-	if bs == nil || err != nil {
-		return nil, err
-	}
-	matches := regexp.MustCompile(`<option\s+value=["']([A-z0-9]+)["']`).FindAllSubmatch(bs, -1)
-	if matches == nil {
-		err = errors.New("requested URL was not found.")
-		return nil, err
-	}
-	for _, m := range matches {
-		volumes = append(volumes, string(m[1]))
-	}
-	return volumes, nil
-}
-
-func (r *KyudbSnu) getCanvases(vol string, jar *cookiejar.Jar) (canvases []string, err error) {
-	sUrl := fmt.Sprintf("%s://%s/pf01/rendererImg.do", r.dt.UrlParsed.Scheme, r.dt.UrlParsed.Host)
-	d := map[string]interface{}{
-		"item_cd": r.itemId,
-		"book_cd": r.dt.BookId,
-		"vol_no":  vol,
-		"page_no": "",
-		"tool":    "1",
-	}
-	ctx := context.Background()
-	cli := gohttp.NewClient(ctx, gohttp.Options{
-		CookieFile: config.Conf.CookieFile,
-		CookieJar:  jar,
-		Headers: map[string]interface{}{
-			"User-Agent":   config.Conf.UserAgent,
-			"Referer":      url.PathEscape(sUrl),
-			"Content-Type": "application/x-www-form-urlencoded",
-		},
-		FormParams: d,
-	})
-	resp, err := cli.Post(sUrl)
-	if err != nil {
-		return nil, err
-	}
-	bs, _ := resp.GetBody()
-	if bs == nil {
-		err = errors.New(resp.GetReasonPhrase())
-		return nil, err
-	}
-	var fromPage string
-	m := regexp.MustCompile(`first_page_no\s+=\s+['"]([A-z0-9]+)['"];`).FindSubmatch(bs)
-	if m != nil {
-		fromPage = string(m[1])
-	}
-	var pageId string
-	m = regexp.MustCompile(`imgFileNm\s+=\s+['"]([^"']+)['"]`).FindSubmatch(bs)
-	if m != nil {
-		pageId = string(m[1])
-	}
-	imgFileNm := filepath.Base(pageId)
-	matches := regexp.MustCompile(`onclick="fn_goPageJumpWithMokIdxClear\('([A-z0-9]+)'\);">([A-z0-9]+)</a>`).FindAllSubmatch(bs, -1)
-	_fromPage := vol + "_" + fromPage
-	for _, match := range matches {
-		_page := vol + "_" + string(match[1])
-		_imgFileNm := strings.ReplaceAll(imgFileNm, _fromPage, _page)
-		_pageId := strings.ReplaceAll(pageId, _fromPage, _page)
-		//imgUrl := fmt.Sprintf("%s://%s/ImageDown.do?imgFileNm=%s&path=%s", r.dt.UrlParsed.Scheme, r.dt.UrlParsed.Host, _imgFileNm, _pageId)
-		imgUrl := fmt.Sprintf("%s://%s/ImageServlet.do?imgFileNm=%s&path=%s", r.dt.UrlParsed.Scheme, r.dt.UrlParsed.Host, _imgFileNm, _pageId)
-		canvases = append(canvases, imgUrl)
-	}
-	return canvases, nil
-}
-
-func (r *KyudbSnu) getPdfUrls(sUrl string) (canvases []string, err error) {
-	type Response struct {
-		RESULT  string `json:"RESULT"`
-		VolList []struct {
-			ISPDF      string      `json:"IS_PDF"`
-			RELADDIMG  interface{} `json:"REL_ADD_IMG"`
-			CALLNUM    string      `json:"CALL_NUM"`
-			RELMAINIMG interface{} `json:"REL_MAIN_IMG"`
-			TOTALCNT   int         `json:"TOTAL_CNT"`
-			RNUM       int         `json:"RNUM"`
-			ORITIT     string      `json:"ORI_TIT"`
-			BOOKCD     string      `json:"BOOK_CD"`
-			BOOKNM     interface{} `json:"BOOK_NM"`
-			ITEMCD     string      `json:"ITEM_CD"`
-			VOLNO      string      `json:"VOL_NO"`
-		} `json:"volList"`
-	}
-
-	d := []byte("book_cd=" + r.dt.BookId)
-	ctx := context.Background()
-	cli := gohttp.NewClient(ctx, gohttp.Options{
-		CookieFile: config.Conf.CookieFile,
-		CookieJar:  r.dt.Jar,
-		Headers: map[string]interface{}{
-			"User-Agent":   config.Conf.UserAgent,
-			"Content-Type": "application/x-www-form-urlencoded",
-			"Referer":      sUrl,
-		},
-		Body: d,
-	})
-	resp, err := cli.Post("https://" + r.dt.UrlParsed.Host + "/ajax/book/mfPdfList.do")
-	if err != nil {
-		return nil, err
-	}
-	bs, _ := resp.GetBody()
-
-	var res Response
-	if err = json.Unmarshal(bs, &res); err != nil {
-		return nil, err
-	}
-	for _, v := range res.VolList {
-		if v.ISPDF == "Y" {
-			pdfUrl := fmt.Sprintf("https://%s/book/mfPdf.do?book_cd=%s&vol_no=%s", r.dt.UrlParsed.Host, v.BOOKCD, v.VOLNO)
-			canvases = append(canvases, pdfUrl)
 		}
 	}
+
+	// 5) 拆模板：目录、文件名、扩展名、文件名前缀
+	baseDir := path.Dir(pathTemplate)              // /data01/.../GC05498_00_0001
+	baseFile := path.Base(pathTemplate)            // GC05498_00_IL_0001_000a.jpg
+	ext := path.Ext(baseFile)                      // .jpg
+	nameNoExt := strings.TrimSuffix(baseFile, ext) // GC05498_00_IL_0001_000a
+
+	// 文件名按最后一个 _ 切出页码段
+	idx := strings.LastIndex(nameNoExt, "_")
+	if idx < 0 {
+		return nil, errors.New("cannot locate page segment in file name")
+	}
+	filePrefix := nameNoExt[:idx+1] // GC05498_00_IL_0001_（含册号，待替换）
+
+	// 6) 从模板中找出当前册号（目录段末尾 4 位）
+	volSegRe := regexp.MustCompile(`_(\d{4})$`)
+	dirVolMatch := volSegRe.FindStringSubmatch(baseDir) // baseDir 末尾 _0001
+	var tplVol string
+	if len(dirVolMatch) > 1 {
+		tplVol = dirVolMatch[1]
+	} else {
+		return nil, errors.New("cannot locate volume segment in path template")
+	}
+
+	canvases = make([]string, 0, len(vols)*len(pageMatches))
+	for _, volNo := range vols {
+		// 7) 替换册号：目录段 _0001 -> _volNo；文件名前缀中的 _0001 -> _volNo
+		curDir := strings.TrimSuffix(baseDir, "_"+tplVol) + "_" + volNo
+		curPrefix := strings.Replace(filePrefix, "_"+tplVol+"_", "_"+volNo+"_", 1)
+
+		for _, pm := range pageMatches {
+			pageNo := pm[1] // 000a / 000b ...
+			newFile := curPrefix + pageNo + ext
+			imgPath := curDir + "/" + newFile
+
+			imgUrl := fmt.Sprintf(
+				"%s://%s/ImageServlet.do?imgFileNm=%s&path=%s",
+				r.parsedUrl.Scheme,
+				r.parsedUrl.Host,
+				url.QueryEscape(newFile),
+				url.QueryEscape(imgPath),
+			)
+			canvases = append(canvases, imgUrl)
+			r.bufBuilder.WriteString(imgUrl)
+			r.bufBuilder.WriteString("\n")
+		}
+	}
+
 	return canvases, nil
 }
 
-func (r *KyudbSnu) getBody(apiUrl string, jar *cookiejar.Jar) ([]byte, error) {
-	ctx := context.Background()
-	cli := gohttp.NewClient(ctx, gohttp.Options{
+func (r *KyudbSnu) getBody(apiUrl string) ([]byte, error) {
+	referer := url.QueryEscape(apiUrl)
+	cli := gohttp.NewClient(r.ctx, gohttp.Options{
 		CookieFile: config.Conf.CookieFile,
-		CookieJar:  jar,
+		CookieJar:  r.jar,
 		Headers: map[string]interface{}{
 			"User-Agent": config.Conf.UserAgent,
+			"Referer":    referer,
 		},
 	})
 	resp, err := cli.Get(apiUrl)
@@ -367,9 +253,25 @@ func (r *KyudbSnu) getBody(apiUrl string, jar *cookiejar.Jar) ([]byte, error) {
 		return nil, err
 	}
 	bs, _ := resp.GetBody()
-	if bs == nil {
-		err = errors.New(resp.GetReasonPhrase())
-		return nil, err
+	if resp.GetStatusCode() != 200 || bs == nil {
+		return nil, errors.New(fmt.Sprintf("ErrCode:%d, %s", resp.GetStatusCode(), resp.GetReasonPhrase()))
 	}
 	return bs, nil
+}
+
+func (r *KyudbSnu) imageDownloader(imgUrl, targetFilePath string) (ok bool, err error) {
+	ctx := context.Background()
+	opts := gohttp.Options{
+		DestFile:    targetFilePath,
+		Overwrite:   false,
+		Concurrency: 1,
+		CookieFile:  config.Conf.CookieFile,
+		HeaderFile:  config.Conf.HeaderFile,
+		CookieJar:   r.jar,
+		Headers: map[string]interface{}{
+			"User-Agent": config.Conf.UserAgent,
+		},
+	}
+	res, err := gohttp.FastGet(ctx, imgUrl, opts)
+	return res != nil && res.GetStatusCode() == 200, err
 }

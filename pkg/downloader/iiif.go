@@ -590,7 +590,7 @@ func (d *IIIFDownloader) downloadAndMergeXMLTiles(ctx context.Context, info *III
 				}
 
 				img, err := d.downloadImage(ctx, tileURL, headers)
-				if err != nil {
+				if err != nil || img == nil {
 					select {
 					case errChan <- fmt.Errorf("下载拼图(%d,%d)失败: %v", x, y, err):
 					default:
