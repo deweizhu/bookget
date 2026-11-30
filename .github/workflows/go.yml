@@ -59,9 +59,9 @@ jobs:
         run: find dist/ -type f
 
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
-          token: ${{ secrets.RELEASE_TOKEN }}  # 替换默认的GITHUB_TOKEN
+          token: ${{ secrets.GITHUB_TOKEN }}  # 替换默认的GITHUB_TOKEN
           tag_name: ${{ github.ref_name }}
           name: "bookget ${{ github.ref_name }}"
           body: "|
