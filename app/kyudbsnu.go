@@ -2,8 +2,9 @@ package app
 
 import (
 	"bookget/config"
+	"bookget/pkg/downloader"
 	"bookget/pkg/gohttp"
-	"bookget/pkg/progressbar"
+	"bookget/pkg/util"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -23,6 +24,7 @@ type KyudbSnu struct {
 	cancel context.CancelFunc
 	client *http.Client
 	jar    *cookiejar.Jar
+	dm     *downloader.DownloadManager
 
 	responseBody []byte
 	tmpFile      string
@@ -39,6 +41,7 @@ type KyudbSnu struct {
 
 func NewKyudbSnu() *KyudbSnu {
 	ctx, cancel := context.WithCancel(context.Background())
+	dm := downloader.NewDownloadManager(ctx, cancel, config.Conf.MaxConcurrent)
 
 	// 创建自定义 Transport 忽略 SSL 验证
 	tr := &http.Transport{
@@ -49,6 +52,7 @@ func NewKyudbSnu() *KyudbSnu {
 	jar, _ := cookiejar.New(nil)
 	return &KyudbSnu{
 		// 初始化字段
+		dm:     dm,
 		client: &http.Client{Timeout: config.Conf.Timeout * time.Second, Jar: jar, Transport: tr},
 		ctx:    ctx,
 		cancel: cancel,
@@ -117,31 +121,36 @@ func (r *KyudbSnu) do(canvases []string) (msg string, err error) {
 	if sizeVol <= 0 {
 		return "[err=letsGo]", err
 	}
-
-	bar := progressbar.Default(int64(sizeVol), "downloading")
+	fmt.Println()
+	counter := 0
 	for i, imgUrl := range canvases {
-		i++
-		sortId := fmt.Sprintf("%04d", i)
-		fileName := sortId + config.Conf.FileExt
-
 		if imgUrl == "" || !config.PageRange(i, sizeVol) {
-			bar.Add(1)
 			continue
 		}
-		//跳过存在的文件
-		targetFilePath := path.Join(r.savePath, fileName)
-		if FileExist(targetFilePath) {
-			bar.Add(1)
+		ext := util.FileExt(imgUrl)
+		sortId := fmt.Sprintf("%04d", i+1)
+		fileName := sortId + ext
+		dest := path.Join(r.savePath, fileName)
+		if FileExist(dest) {
 			continue
 		}
+		// 添加GET下载任务
+		r.dm.AddTask(
+			imgUrl,
+			"GET",
+			map[string]string{"User-Agent": config.Conf.UserAgent},
+			nil,
+			r.savePath,
+			fileName,
+			config.Conf.Threads,
+		)
+		counter++
 
-		ok, err := r.imageDownloader(imgUrl, targetFilePath)
-		if err == nil && ok {
-			bar.Add(1)
-		}
 	}
 	fmt.Println()
-	return "", err
+	r.dm.SetBar(counter)
+	r.dm.Start()
+	return "", nil
 }
 
 func (r *KyudbSnu) getCanvases(vol string) (canvases []string, err error) {
